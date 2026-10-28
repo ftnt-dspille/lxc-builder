@@ -623,9 +623,15 @@ mask2prefix() {
 
 is_up() { ip link show dev "$1" 2>/dev/null | grep -q "state UP"; }
 
-managed=""
-for f in /etc/network/interfaces.d/*.conf; do
-    [ -f "$f" ] || continue
+# apply_conf FILE: parse one interfaces.d/*.conf and (re)assert its config.
+# Idempotent and safe to call repeatedly from the settle loop. This is how the
+# default route survives FS's veth-attach bounce -- a post-attach link down/up
+# FLUSHES routes, so a one-time `ip route` is lost and the guest keeps its address
+# but has no default gateway (symptom: gateway pings, DNS/egress dead). We re-add
+# it every pass. Likewise DHCP: a single `dhclient -1` gives up if the server
+# wasn't ready at boot, so we run a retrying daemon instead.
+apply_conf() {
+    f="$1"
     iface=""; method=""; addr=""; mask=""; gw=""
     while read -r key val rest; do
         case "$key" in
@@ -635,42 +641,54 @@ for f in /etc/network/interfaces.d/*.conf; do
             gateway) gw="$val" ;;
         esac
     done < "$f"
-    [ -n "$iface" ] || continue
-
-    # Wait up to ~15s for FS to attach the device before configuring it.
-    i=0
-    while [ $i -lt 30 ] && ! ip link show dev "$iface" >/dev/null 2>&1; do
-        i=$((i+1)); sleep 0.5
-    done
-    ip link show dev "$iface" >/dev/null 2>&1 || continue
-
+    [ -n "$iface" ] || return 0
+    ip link show dev "$iface" >/dev/null 2>&1 || return 0
     ip link set "$iface" up 2>/dev/null || true
-    managed="$managed $iface"
     case "$method" in
         *static*)
-            [ -n "$addr" ] || continue
+            [ -n "$addr" ] || return 0
             pfx=24; [ -n "$mask" ] && pfx=$(mask2prefix "$mask")
             ip addr show dev "$iface" | grep -q "inet $addr/" \
-                || ip addr add "$addr/$pfx" dev "$iface"
+                || ip addr add "$addr/$pfx" dev "$iface" 2>/dev/null || true
+            # Re-assert the default route EVERY pass (not just link-up): a veth
+            # down/up flushes it, and only re-adding it restores egress.
             [ -n "$gw" ] && ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
             ;;
         *dhcp*)
-            command -v dhclient >/dev/null 2>&1 && dhclient -1 "$iface" 2>/dev/null || true
+            ip -4 addr show dev "$iface" 2>/dev/null | grep -q 'inet ' && return 0
+            command -v dhclient >/dev/null 2>&1 || return 0
+            # Start a BACKGROUNDED dhclient (not -1) once: it keeps retrying the
+            # DISCOVER until the System Host answers, instead of a single shot.
+            pgrep -f "dhclient.* $iface\$" >/dev/null 2>&1 \
+                || dhclient "$iface" 2>/dev/null || true
             ;;
         *) : ;;  # manual: link up only
     esac
+    return 0
+}
+
+# Wait up to ~15s for FS to attach the first configured device, then apply all.
+first=$(awk '/^[[:space:]]*iface/{print $2; exit}' /etc/network/interfaces.d/*.conf 2>/dev/null)
+i=0
+while [ $i -lt 30 ] && [ -n "$first" ] && ! ip link show dev "$first" >/dev/null 2>&1; do
+    i=$((i+1)); sleep 0.5
+done
+managed=$(awk '/^[[:space:]]*iface/{print $2}' /etc/network/interfaces.d/*.conf 2>/dev/null)
+for f in /etc/network/interfaces.d/*.conf; do
+    [ -f "$f" ] && apply_conf "$f"
 done
 
-# Settle loop: re-assert link-up for ~20s so a post-attach FS toggle that lands
-# after the config pass still ends with the interface UP. Backgrounded so the
-# oneshot returns immediately (sshd isn't delayed); the unit uses KillMode=process
-# so this child survives the oneshot exit.
+# Settle loop: re-assert addr + default route + link (and let DHCP keep trying)
+# for ~25s so a post-attach FS veth bounce that flushes the address/route still
+# ends correctly configured. Backgrounded so the oneshot returns immediately
+# (sshd isn't delayed); the unit uses KillMode=process so this watchdog and any
+# dhclient daemon survive the oneshot exit.
 [ -n "$managed" ] || exit 0
 (
     i=0
-    while [ $i -lt 20 ]; do
-        for iface in $managed; do
-            is_up "$iface" || ip link set "$iface" up 2>/dev/null || true
+    while [ $i -lt 25 ]; do
+        for f in /etc/network/interfaces.d/*.conf; do
+            [ -f "$f" ] && apply_conf "$f" >/dev/null 2>&1 || true
         done
         i=$((i+1)); sleep 1
     done
