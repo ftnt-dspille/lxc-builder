@@ -19,6 +19,19 @@ $PKG_MGR install -y -q dnf-plugins-core
 echo "[install-docker] adding docker-ce repo ..."
 $PKG_MGR config-manager -y --add-repo https://download.docker.com/linux/centos/docker-ce.repo
 
+# The docker-ce.repo uses $releasever in its URLs. After the Rocky minor-pin
+# (distro-sync --releasever 9.7) that resolves to "9.7", but download.docker.com
+# only publishes by MAJOR (/linux/centos/9/...). Left as-is the repodata 404s:
+#   "Cannot download repodata/repomd.xml: All mirrors were tried"
+# Pin the repo's releasever to the EL major so the URLs resolve.
+MAJOR="$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID%%.*}")"
+[ -n "$MAJOR" ] || MAJOR=9
+echo "[install-docker] pinning docker-ce repo to EL major $MAJOR ..."
+sed -i "s/\$releasever/${MAJOR}/g" /etc/yum.repos.d/docker-ce.repo
+# gpgcheck stays on: docker-ce.repo ships gpgcheck=1 + gpgkey on download.docker.com
+# and that host is reachable here (the .repo file itself downloads fine). The only
+# failure was the wrong $releasever path, fixed above -- don't weaken verification.
+
 echo "[install-docker] installing docker-ce ..."
 $PKG_MGR install -y -q \
     docker-ce \
