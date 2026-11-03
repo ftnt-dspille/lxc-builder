@@ -534,14 +534,15 @@ chroot "$ROOT" $CHROOT_SHELL -c "
     sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
     sed -i 's/#PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config || true
 
-    # Key provided and no SSH *user* password -> SSH is key-only. ROOT_PASSWORD
-    # is intentionally NOT part of this condition: it's a CONSOLE/recovery
-    # credential (getty), and PermitRootLogin no still blocks root over SSH, so
-    # SSH stays key-only even with a root password set for serial-console debug.
-    if [[ -n '$SSH_KEY_FILE' && -z '$SSH_PASSWORD' ]]; then
-        sed -i 's/PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config || true
-        sed -i 's/PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config || true
-    fi
+    # Root keeps password login over SSH even when a key is given: Fabric Studio
+    # writes the fabric's password into an LXC at deploy, and that is how people
+    # sign in to it. A stock repo image behaves the same way.
+    sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true
+    sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
+    # a drop-in from the distro (Debian/Ubuntu cloud configs) must not undo it
+    for f in /etc/ssh/sshd_config.d/*.conf; do
+        [ -f \"\$f\" ] && sed -i -E 's/^(PasswordAuthentication|PermitRootLogin).*//' \"\$f\" || true
+    done
 "
 
 # Distribution-specific post-install configuration
