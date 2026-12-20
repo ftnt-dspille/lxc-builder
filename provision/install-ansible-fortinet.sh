@@ -8,7 +8,7 @@ set -eu
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ansible-core python3-pip python3-requests sshpass curl netcat-traditional
+apt-get install -y -qq ansible-core python3-pip python3-requests curl netcat-traditional
 
 ansible-galaxy collection install \
     fortinet.fortios \
